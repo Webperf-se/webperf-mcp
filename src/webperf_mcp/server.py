@@ -19,8 +19,10 @@ Run it over stdio from any MCP client (Claude Desktop, etc.). No hosting needed.
 
 from __future__ import annotations
 
+import functools
 import html
 import json
+import logging
 import os
 import re
 import sys
@@ -31,6 +33,7 @@ from urllib.parse import urlparse
 
 import httpx
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 # The .mcpb bundle runs this file as a bare script (`uv run src/webperf_mcp/server.py`),
@@ -76,9 +79,19 @@ ORDERING = ToolAnnotations(
 )
 
 
+def _env(name: str, env: dict[str, str] | None = None) -> str:
+    """An environment variable, stripped, or "" when unset.
+
+    A value that still holds a `${...}` placeholder counts as unset: Claude
+    Desktop passes `${user_config.x}` through verbatim when an optional
+    setting has no default and was left empty.
+    """
+    raw = (env if env is not None else os.environ).get(name, "").strip()
+    return "" if "${" in raw else raw
+
+
 def _bool_env(name: str, env: dict[str, str] | None = None) -> bool:
-    raw = (env if env is not None else os.environ).get(name, "").strip().lower()
-    return raw in ("1", "true", "yes", "on")
+    return _env(name, env).lower() in ("1", "true", "yes", "on")
 
 
 # Ordering is opt-in per install (WEBPERF_ALLOW_ORDERING=true). Off, the server
@@ -128,9 +141,10 @@ convention and reports every value it rewrote; pass those notes on. When a
 value is rejected, offer the suggested or allowed values. Adding a new value
 to the convention is the user's decision, not yours. check_campaign_urls
 audits links people already use. With an API key the convention lives in
-Webperf Cloud per site (pass site_id); without one, in the local JSON file
-named by WEBPERF_CAMPAIGN_CONVENTION. If no convention exists yet, follow the
-setup_campaign_convention prompt with the user before tagging anything.
+Webperf Cloud per site (pass site_id); without one, in a local JSON file.
+If no convention exists yet, follow the setup_campaign_convention prompt with
+the user before tagging anything. The campaign tools report failures as ok
+false with a code and next_step; follow next_step.
 """
 
 CONVENTION_EDITS_ON = """\
@@ -174,18 +188,32 @@ def _instructions(ordering: bool, edits: bool) -> str:
     return text + "Nothing here deletes anything.\n"
 
 
-class WebperfError(Exception):
+class WebperfError(ToolError):
     """Raised with a human-readable message that is safe to show the user.
 
     `kind` classifies the failure so tools like check_api_key can branch on it:
     config, auth, forbidden, not_found, bad_request, rate_limited, unreachable,
-    server, invalid_response.
+    server, invalid_response. `code` is the stable code the campaign tools
+    return; when left out it is derived from `kind`. `next_step` tells the
+    model what to do about it.
+
+    It is a ToolError so that mcp passes the message on. Any other exception
+    reaches the client as a bare "Error executing tool <name>".
     """
 
-    def __init__(self, message: str, kind: str = "error", status: int | None = None):
+    def __init__(
+        self,
+        message: str,
+        kind: str = "error",
+        status: int | None = None,
+        code: str | None = None,
+        next_step: str | None = None,
+    ):
         super().__init__(message)
         self.kind = kind
         self.status = status
+        self.code = code
+        self.next_step = next_step
 
 
 # ---------------------------------------------------------------------------
@@ -200,7 +228,7 @@ def _resolve_api_base() -> tuple[str, str | None]:
     plain http for anything but localhost. A non-Webperf https host is
     allowed (staging, proxies) but flagged on stderr so it is never silent.
     """
-    raw = (os.environ.get("WEBPERF_API_BASE") or DEFAULT_API_BASE).strip().rstrip("/")
+    raw = (_env("WEBPERF_API_BASE") or DEFAULT_API_BASE).rstrip("/")
     parsed = urlparse(raw)
     host = (parsed.hostname or "").lower()
     if not parsed.scheme or not host:
@@ -227,7 +255,7 @@ def _float_env(name: str, default: float, env: dict[str, str] | None = None) -> 
     an unparseable or negative value is reported on stderr and ignored, the
     same way an invalid WEBPERF_API_BASE is.
     """
-    raw = (env if env is not None else os.environ).get(name, "").strip()
+    raw = _env(name, env)
     if not raw:
         return default
     try:
@@ -278,7 +306,7 @@ def _http() -> httpx.Client:
 
 
 def _get_api_key() -> str:
-    key = os.environ.get("WEBPERF_API_KEY", "").strip()
+    key = _env("WEBPERF_API_KEY")
     if not key:
         raise WebperfError(
             "No API key configured. This tool needs a Webperf Cloud API key: set "
@@ -720,7 +748,7 @@ def check_api_key() -> dict:
 
 
 def _check_api_key() -> dict:
-    key = os.environ.get("WEBPERF_API_KEY", "").strip()
+    key = _env("WEBPERF_API_KEY")
     if not key:
         return {
             "ok": False,
@@ -1529,18 +1557,104 @@ def get_audit_file(site_id: int, folder: str, file: str) -> dict:
 CONTEXT_PATH = "/0.1/context/campaign_convention"
 MAX_URLS_TO_CHECK = 50
 
+_log = logging.getLogger("webperf_mcp")
 
-def _convention_path() -> Path | None:
-    raw = os.environ.get("WEBPERF_CAMPAIGN_CONVENTION", "").strip()
-    return Path(raw).expanduser() if raw else None
+# Codes for WebperfError kinds, for the campaign tools' structured errors.
+_KIND_CODES = {
+    "config": "CONFIG_INVALID",
+    "auth": "AUTH_FAILED",
+    "forbidden": "FORBIDDEN",
+    "not_found": "NOT_FOUND",
+    "bad_request": "INVALID_ARGUMENT",
+    "conflict": "CONFLICT",
+    "rate_limited": "RATE_LIMITED",
+    "unreachable": "API_UNREACHABLE",
+}
+
+
+def _structured(fn):
+    """Answer every failure as {"ok": false, "code", "errors"} instead of raising.
+
+    The campaign tools already answer a value outside the convention with
+    ok false, so a missing convention or a bad URL should look the same, not
+    like a crash. Unexpected exceptions are logged with their traceback to
+    stderr, which is the MCP client's server log.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except WebperfError as exc:
+            out: dict[str, Any] = {
+                "ok": False,
+                "code": exc.code or _KIND_CODES.get(exc.kind, "API_ERROR"),
+                "errors": [str(exc)],
+            }
+            if exc.next_step:
+                out["next_step"] = exc.next_step
+            return out
+        except Exception:
+            _log.exception("%s failed", fn.__name__)
+            return {
+                "ok": False,
+                "code": "INTERNAL_ERROR",
+                "errors": [f"{fn.__name__} failed unexpectedly. The traceback is in the MCP "
+                           "server log."],
+            }
+
+    return wrapper
+
+
+def _default_convention_path() -> Path:
+    """campaign_convention.json in the user's config folder for this OS."""
+    if sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    elif sys.platform == "win32":
+        base = Path(_env("APPDATA") or Path.home() / "AppData" / "Roaming")
+    else:
+        base = Path(_env("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return base / "webperf-mcp" / "campaign_convention.json"
+
+
+def _convention_file() -> tuple[Path | None, bool]:
+    """(path, is_default) of the local convention file.
+
+    WEBPERF_CAMPAIGN_CONVENTION wins. Without it, and without a key, the
+    default file in the user's config folder. With a key there is no default:
+    the convention belongs in Webperf Cloud, and a silent local copy beside
+    it is how two conventions start to drift.
+    """
+    raw = _env("WEBPERF_CAMPAIGN_CONVENTION")
+    if raw:
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            raise WebperfError(
+                f"WEBPERF_CAMPAIGN_CONVENTION must be an absolute path (got {raw!r}). A "
+                "relative path would depend on the folder the MCP client starts the server in.",
+                kind="config", code="CONVENTION_FILE_INVALID",
+            )
+        return path, False
+    if _has_key():
+        return None, False
+    return _default_convention_path(), True
 
 
 def _has_key() -> bool:
-    return bool(os.environ.get("WEBPERF_API_KEY", "").strip())
+    return bool(_env("WEBPERF_API_KEY"))
+
+
+def _setup_next_step() -> str:
+    if CONVENTION_EDITS_ENABLED:
+        return ("No convention is saved yet. Go through the setup_campaign_convention questions "
+                "with the user, starting from the starter in get_campaign_convention, and save "
+                "the result with save_campaign_convention once they agree.")
+    return ("No convention is saved yet. Saving one needs \"Allow editing the campaign "
+            "convention\" turned on in the extension settings (WEBPERF_ALLOW_CONVENTION_EDITS).")
 
 
 def _load_convention(site_id: int | None) -> dict:
-    """Where the convention lives and what it says.
+    """Where the convention lives and what it says. Shared by every campaign tool.
 
     With site_id the cloud copy wins, even if a local file is configured: a
     silent fallback to a stale local copy would defeat the point of sharing
@@ -1548,14 +1662,13 @@ def _load_convention(site_id: int | None) -> dict:
     local file is an error, since the user has a cloud convention we cannot
     pick a site for.
     """
-    path = _convention_path()
     if site_id is not None:
         sid = _site_id(site_id)
         data = _request("GET", CONTEXT_PATH, headers=_site_headers(sid), cache=False)
         notes = []
-        if path:
-            notes.append(f"Using the convention in Webperf Cloud; the local file {path} is "
-                         "ignored when site_id is given.")
+        if _env("WEBPERF_CAMPAIGN_CONVENTION"):
+            notes.append("Using the convention in Webperf Cloud; the local file is ignored "
+                         "when site_id is given.")
         return {
             "stored_in": "webperf_cloud",
             "site_id": data.get("site_id", sid),
@@ -1565,41 +1678,44 @@ def _load_convention(site_id: int | None) -> dict:
             "modified_by": data.get("modified_by"),
             "notes": notes,
         }
-    if path:
-        if not path.exists():
-            return {"stored_in": "local_file", "path": str(path), "convention": None, "notes": [
-                f"{path} does not exist yet; saving creates it."]}
-        try:
-            conv = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise WebperfError(f"Could not read {path}: {exc}", kind="config") from None
-        errors = tagging.validate_convention(conv)
-        if errors:
-            raise WebperfError(f"The convention in {path} is not valid: " + "; ".join(errors),
-                               kind="config")
-        notes = []
-        if _has_key():
-            notes.append("Pass site_id to use your organisation's convention in Webperf Cloud "
-                         "instead of this local file.")
-        return {"stored_in": "local_file", "path": str(path), "convention": conv, "notes": notes}
-    if _has_key():
+    path, is_default = _convention_file()
+    if path is None:
         raise WebperfError(
             "Pass site_id (from list_my_sites) to use the campaign convention stored for that "
             "site in Webperf Cloud, or set WEBPERF_CAMPAIGN_CONVENTION to a local JSON file.",
-            kind="bad_request",
+            kind="bad_request", code="CONVENTION_NOT_CONFIGURED",
+            next_step="Ask the user which of their sites the convention belongs to "
+                      "(list_my_sites) and pass its site_id.",
         )
-    return {"stored_in": None, "convention": None, "notes": [
-        "No convention is configured. Without an API key it lives in a local JSON file: set "
-        "WEBPERF_CAMPAIGN_CONVENTION to its path in the MCP client config."]}
+    local = {"stored_in": "local_file", "path": str(path),
+             "path_from": "default" if is_default else "WEBPERF_CAMPAIGN_CONVENTION"}
+    if not path.exists():
+        return {**local, "convention": None, "notes": [
+            f"{path} does not exist yet; save_campaign_convention creates it."]}
+    try:
+        conv = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise WebperfError(f"Could not read {path}: {exc}", kind="config",
+                           code="CONVENTION_FILE_INVALID") from None
+    errors = tagging.validate_convention(conv)
+    if errors:
+        raise WebperfError(f"The convention in {path} is not valid: " + "; ".join(errors),
+                           kind="config", code="CONVENTION_FILE_INVALID")
+    notes = []
+    if _has_key():
+        notes.append("Pass site_id to use your organisation's convention in Webperf Cloud "
+                     "instead of this local file.")
+    return {**local, "convention": conv, "notes": notes}
 
 
 def _require_convention(site_id: int | None) -> dict:
     loaded = _load_convention(site_id)
     if loaded["convention"] is None:
+        where = loaded.get("path") or "Webperf Cloud"
         raise WebperfError(
-            "No campaign convention is saved yet, so there is nothing to tag against. Call "
-            "get_campaign_convention for a starter and set one up with the user first.",
-            kind="not_found",
+            f"No campaign convention is saved yet ({where}), so there is nothing to tag "
+            "against. Nothing was tagged.",
+            kind="not_found", code="CONVENTION_NOT_SAVED", next_step=_setup_next_step(),
         )
     return loaded
 
@@ -1629,55 +1745,57 @@ def _save_convention(conv: dict, site_id: int | None, base_revision: int | None)
                     status=409,
                 ) from None
             raise
-        return {"saved": True, "stored_in": "webperf_cloud", "site_id": data.get("site_id", sid),
-                "revision": data.get("revision")}
-    path = _convention_path()
+        return {"ok": True, "saved": True, "stored_in": "webperf_cloud",
+                "site_id": data.get("site_id", sid), "revision": data.get("revision")}
+    path, is_default = _convention_file()
     if path is None:
         raise WebperfError(
             "Pass site_id to save in Webperf Cloud, or set WEBPERF_CAMPAIGN_CONVENTION to a "
-            "local JSON file." if _has_key() else
-            "Set WEBPERF_CAMPAIGN_CONVENTION to the path of a local JSON file to save the "
-            "convention in.",
-            kind="config",
+            "local JSON file.",
+            kind="bad_request", code="CONVENTION_NOT_CONFIGURED",
         )
-    if not path.parent.is_dir():
-        raise WebperfError(f"The folder {path.parent} does not exist.", kind="config")
+    if is_default:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    elif not path.parent.is_dir():
+        raise WebperfError(f"The folder {path.parent} does not exist.", kind="config",
+                           code="CONVENTION_FILE_INVALID")
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(conv, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
-    return {"saved": True, "stored_in": "local_file", "path": str(path)}
+    try:
+        tmp.write_text(json.dumps(conv, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as exc:
+        raise WebperfError(f"Could not write {path}: {exc}", kind="config",
+                           code="CONVENTION_FILE_INVALID") from None
+    return {"ok": True, "saved": True, "stored_in": "local_file", "path": str(path)}
 
 
 @mcp.tool(annotations=READ_ONLY)
+@_structured
 def get_campaign_convention(site_id: int | None = None) -> dict:
     """The organisation's naming convention for campaign (UTM/MTM) tagging.
 
     With an API key, pass site_id to read the convention stored for that site
     in Webperf Cloud; everyone with access to the site shares it. Without a
-    key it is read from the local file in WEBPERF_CAMPAIGN_CONVENTION.
+    key it is read from the local file in WEBPERF_CAMPAIGN_CONVENTION, or by
+    default campaign_convention.json in the user's config folder.
 
     When nothing is saved yet, the result has convention null and a starter
     to set one up from with the user. Keep revision: saving needs it.
+    Failures come back as ok false with a code and next_step.
 
     Args:
         site_id: Numeric id of one of the user's sites, from list_my_sites.
     """
-    loaded = _load_convention(site_id)
+    loaded = {"ok": True, **_load_convention(site_id)}
     loaded["editing_enabled"] = CONVENTION_EDITS_ENABLED
     if loaded["convention"] is None:
         loaded["starter"] = tagging.STARTER_CONVENTION
-        loaded["next_step"] = (
-            "No convention is saved yet. Go through the setup_campaign_convention questions "
-            "with the user, starting from the starter, and save the result with "
-            "save_campaign_convention once they agree."
-            if CONVENTION_EDITS_ENABLED else
-            "No convention is saved yet. Saving one needs \"Allow editing the campaign "
-            "convention\" turned on in the extension settings (WEBPERF_ALLOW_CONVENTION_EDITS)."
-        )
+        loaded["next_step"] = _setup_next_step()
     return loaded
 
 
 @mcp.tool(annotations=READ_ONLY)
+@_structured
 def build_campaign_url(
     url: str,
     source: str,
@@ -1697,9 +1815,11 @@ def build_campaign_url(
     ones. Every rewrite is listed in changes; tell the user about them.
     Existing utm_/mtm_ tags on the URL are replaced, not duplicated.
 
-    Returns ok true with the tagged url, or ok false with errors and
-    suggestions. On ok false, ask the user to choose; do not pick for them
-    and do not add values to the convention unless they ask.
+    Returns ok true with the tagged url, or ok false with a code, errors and
+    next_step. With code CONVENTION_MISMATCH there are suggestions: ask the
+    user to choose; do not pick for them and do not add values to the
+    convention unless they ask. With CONVENTION_NOT_SAVED nothing was
+    tagged: set up a convention with the user first.
 
     Args:
         url: The full landing page address.
@@ -1717,7 +1837,7 @@ def build_campaign_url(
     conv = loaded["convention"]
     problem = tagging.check_target(url)
     if problem:
-        raise WebperfError(problem, kind="bad_request")
+        raise WebperfError(problem, kind="bad_request", code="INVALID_URL")
 
     result = tagging.evaluate(conv, {"source": source, "medium": medium, "campaign": campaign,
                                      "content": content, "term": term})
@@ -1731,6 +1851,7 @@ def build_campaign_url(
     if result["errors"]:
         return {
             "ok": False,
+            "code": "CONVENTION_MISMATCH",
             "errors": result["errors"],
             "suggestions": result["suggestions"],
             "changes": result["changes"],
@@ -1755,6 +1876,7 @@ def build_campaign_url(
 
 
 @mcp.tool(annotations=READ_ONLY)
+@_structured
 def check_campaign_urls(urls: list[str], site_id: int | None = None) -> dict:
     """Audit already tagged URLs against the organisation's convention.
 
@@ -1805,9 +1927,11 @@ def check_campaign_urls(urls: list[str], site_id: int | None = None) -> dict:
     counts: dict[str, int] = {}
     for r in results:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
-    return {"convention_from": loaded["stored_in"], "summary": counts, "results": results}
+    return {"ok": True, "convention_from": loaded["stored_in"], "summary": counts,
+            "results": results}
 
 
+@_structured
 def save_campaign_convention(
     convention: dict, site_id: int | None = None, base_revision: int | None = None
 ) -> dict:
@@ -1831,6 +1955,7 @@ def save_campaign_convention(
     return _save_convention(convention, site_id, base_revision)
 
 
+@_structured
 def add_campaign_value(
     parameter: str, value: str, site_id: int | None = None, aliases: list[str] | None = None
 ) -> dict:
@@ -1871,7 +1996,8 @@ def add_campaign_value(
         if not known:
             del rules["aliases"]
         if clean in values and not new_aliases:
-            return {"added": False, "value": clean, "reason": f"{clean!r} is already allowed."}
+            return {"ok": True, "added": False, "value": clean,
+                    "reason": f"{clean!r} is already allowed."}
         if clean not in values:
             values.append(clean)
         try:

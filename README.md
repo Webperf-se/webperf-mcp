@@ -125,8 +125,43 @@ so `Höstkampanj` becomes `hostkampanj`.
 
 With an API key the convention is stored in Webperf Cloud for a site, and
 everyone with access to that site shares it; pass `site_id`. Without a key it
-lives in a local JSON file named by `WEBPERF_CAMPAIGN_CONVENTION`. When both
-exist and `site_id` is given, the cloud copy wins.
+lives in a local JSON file: the one `WEBPERF_CAMPAIGN_CONVENTION` names, or by
+default `campaign_convention.json` in your config folder:
+
+| OS | Default file |
+| --- | --- |
+| macOS | `~/Library/Application Support/webperf-mcp/campaign_convention.json` |
+| Windows | `%APPDATA%\webperf-mcp\campaign_convention.json` |
+| Linux | `$XDG_CONFIG_HOME/webperf-mcp/campaign_convention.json` (`~/.config/...` when unset) |
+
+The default applies only without an API key. With a key, a local file is used
+only if you set one; otherwise pass `site_id`. When both exist and `site_id` is
+given, the cloud copy wins. A configured path must be absolute; `~` is
+expanded. Saving to the default file creates its folder; saving to a path you
+configured needs the folder to exist.
+
+`build_campaign_url` and `check_campaign_urls` never tag against the starter.
+Until a convention is saved they return `ok: false` with code
+`CONVENTION_NOT_SAVED` and a `next_step` that points to the setup prompt and
+`save_campaign_convention`.
+
+All five campaign tools report failures as data rather than as a tool error:
+
+```json
+{"ok": false, "code": "CONVENTION_FILE_INVALID", "errors": ["Could not read ..."], "next_step": "..."}
+```
+
+| Code | Meaning |
+| --- | --- |
+| `CONVENTION_NOT_SAVED` | No convention in the file or in Webperf Cloud yet |
+| `CONVENTION_NOT_CONFIGURED` | An API key but no `site_id` and no local file |
+| `CONVENTION_FILE_INVALID` | The file is not readable, not JSON, not a valid convention, or the path is relative |
+| `CONVENTION_MISMATCH` | A value is outside the convention; see `suggestions` |
+| `INVALID_URL` | The landing page is not a full http(s) address |
+| `INVALID_ARGUMENT` | Another argument is wrong |
+| `CONFLICT` | A colleague saved the cloud convention in between |
+| `AUTH_FAILED`, `FORBIDDEN`, `NOT_FOUND`, `RATE_LIMITED`, `API_UNREACHABLE`, `API_ERROR`, `CONFIG_INVALID` | From the Webperf API or its configuration |
+| `INTERNAL_ERROR` | A bug; the traceback is in the MCP server log |
 
 | Tool | What it does | Endpoint |
 | --- | --- | --- |
@@ -234,7 +269,7 @@ need them when configuring a client by hand.
 | `WEBPERF_API_KEY` | no | — | Your Webperf Cloud API key. Without it only the open-data tools work |
 | `WEBPERF_ALLOW_ORDERING` | no | `false` | `true` adds `order_retest` and `order_private_test`, which spend credits. Off, the server is strictly read-only |
 | `WEBPERF_ALLOW_CONVENTION_EDITS` | no | `false` | `true` adds `save_campaign_convention` and `add_campaign_value` |
-| `WEBPERF_CAMPAIGN_CONVENTION` | no | — | Path to a local JSON file with the campaign convention, for use without an API key |
+| `WEBPERF_CAMPAIGN_CONVENTION` | no | `campaign_convention.json` in your config folder, without a key | Absolute path to a local JSON file with the campaign convention. See [Campaign tagging](#campaign-tagging-utmmtm) |
 | `WEBPERF_API_BASE` | no | `https://api.webperf.se` | API base URL (e.g. staging). Must be `https` unless localhost |
 | `WEBPERF_HTTP_TIMEOUT` | no | `30` | Per-request timeout in seconds |
 | `WEBPERF_CACHE_TTL` | no | `60` | Seconds to reuse an identical GET response in-process. `0` disables |

@@ -6,7 +6,9 @@ api.webperf.se; the local one through a file in tmp_path.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 
 import httpx
 import pytest
@@ -30,9 +32,11 @@ CONV = {
 
 
 @pytest.fixture(autouse=True)
-def _isolate(monkeypatch):
+def _isolate(monkeypatch, tmp_path):
     monkeypatch.setenv("WEBPERF_API_KEY", "")
     monkeypatch.delenv("WEBPERF_CAMPAIGN_CONVENTION", raising=False)
+    default = tmp_path / "config" / "webperf-mcp" / "campaign_convention.json"
+    monkeypatch.setattr(server, "_default_convention_path", lambda: default)
     monkeypatch.setattr(server, "_CONFIG_ERROR", None)
     server._cache.clear()
     yield
@@ -44,6 +48,11 @@ def local(tmp_path, monkeypatch):
     path = tmp_path / "convention.json"
     monkeypatch.setenv("WEBPERF_CAMPAIGN_CONVENTION", str(path))
     return path
+
+
+@pytest.fixture
+def default_path():
+    return server._default_convention_path()
 
 
 @pytest.fixture
@@ -188,14 +197,53 @@ def test_build_warns_about_unassigned_medium_and_internal_links(local_conv):
 
 
 def test_build_refuses_a_relative_url(local_conv):
-    with pytest.raises(server.WebperfError):
-        server.build_campaign_url("acme.se/kampanj", "facebook", "social", "acme_2026q4_host")
+    r = server.build_campaign_url("acme.se/kampanj", "facebook", "social", "acme_2026q4_host")
+    assert r["ok"] is False and r["code"] == "INVALID_URL"
 
 
-def test_build_without_any_convention_says_how_to_start():
-    with pytest.raises(server.WebperfError) as exc:
-        server.build_campaign_url("https://acme.se/", "facebook", "social", "x")
-    assert exc.value.kind == "not_found"
+def test_build_without_any_convention_says_how_to_start(default_path):
+    r = server.build_campaign_url("https://acme.se/", "facebook", "social", "x")
+    assert r["ok"] is False and r["code"] == "CONVENTION_NOT_SAVED" and "url" not in r
+    assert str(default_path) in r["errors"][0]
+    assert "Allow editing the campaign convention" in r["next_step"]
+
+
+def test_build_without_convention_points_to_saving_when_edits_are_on(monkeypatch):
+    monkeypatch.setattr(server, "CONVENTION_EDITS_ENABLED", True)
+    r = server.build_campaign_url("https://acme.se/", "facebook", "social", "x")
+    assert r["code"] == "CONVENTION_NOT_SAVED"
+    assert "save_campaign_convention" in r["next_step"]
+
+
+def test_build_with_missing_file_is_not_saved(local):
+    r = server.build_campaign_url("https://acme.se/", "facebook", "social", "x")
+    assert r["code"] == "CONVENTION_NOT_SAVED" and str(local) in r["errors"][0]
+
+
+def test_build_maps_ln_and_folds_swedish_letters(local_conv):
+    r = server.build_campaign_url("https://acme.se/", "ln", "social", "acme_2026q4_Höstrea",
+                                  content="Blå knapp")
+    assert r["ok"] is True
+    assert r["values"] == {"source": "linkedin", "medium": "social",
+                           "campaign": "acme_2026q4_hostrea", "content": "bla_knapp"}
+    assert "source: 'ln' -> 'linkedin'" in r["changes"]
+    assert "campaign: 'acme_2026q4_Höstrea' -> 'acme_2026q4_hostrea'" in r["changes"]
+
+
+def test_build_replaces_existing_tags_instead_of_duplicating(local_conv):
+    r = server.build_campaign_url(
+        "https://acme.se/p?id=1&utm_source=fb&UTM_MEDIUM=x&utm_campaign=old",
+        "facebook", "social", "acme_2026q4_host")
+    assert r["url"] == ("https://acme.se/p?id=1&utm_source=facebook&utm_medium=social"
+                        "&utm_campaign=acme_2026q4_host")
+    assert r["url"].lower().count("utm_source") == 1
+    assert r["url"].lower().count("utm_medium") == 1
+    assert any(c.startswith("replaced existing tags") for c in r["changes"])
+
+
+def test_build_mismatch_has_a_code(local_conv):
+    r = server.build_campaign_url("https://acme.se/", "tiktok", "social", "acme_2026q4_host")
+    assert r["code"] == "CONVENTION_MISMATCH"
 
 
 # --- check_campaign_urls --------------------------------------------------
@@ -217,26 +265,92 @@ def test_check_sorts_urls_by_status(local_conv):
     assert "format: mtm -> utm" in r["results"][2]["changes"]
     assert r["summary"] == {"compliant": 1, "fixable": 2, "non_compliant": 1, "untagged": 1,
                             "invalid": 1}
+    assert r["ok"] is True
+
+
+def test_check_fixes_duplicated_tags(local_conv):
+    r = server.check_campaign_urls([
+        "https://acme.se/?utm_source=ln&utm_source=linkedin&utm_medium=social"
+        "&utm_campaign=acme_2026q4_host"])
+    entry = r["results"][0]
+    assert entry["status"] == "fixable"
+    assert "utm_source appears more than once" in entry["changes"]
+    assert entry["fixed_url"] == ("https://acme.se/?utm_source=linkedin&utm_medium=social"
+                                  "&utm_campaign=acme_2026q4_host")
+
+
+def test_check_without_convention_is_not_saved():
+    r = server.check_campaign_urls(["https://acme.se/?utm_source=facebook"])
+    assert r["ok"] is False and r["code"] == "CONVENTION_NOT_SAVED"
 
 
 def test_check_is_capped(local_conv):
-    with pytest.raises(server.WebperfError):
-        server.check_campaign_urls(["https://acme.se/"] * 51)
+    r = server.check_campaign_urls(["https://acme.se/"] * 51)
+    assert r["ok"] is False and r["code"] == "INVALID_ARGUMENT"
 
 
 # --- where the convention lives -------------------------------------------
 
 
-def test_no_key_no_file_offers_the_starter():
+def test_no_key_no_file_offers_the_starter(default_path):
     r = server.get_campaign_convention()
+    assert r["ok"] is True
     assert r["convention"] is None and r["starter"] == tagging.STARTER_CONVENTION
+    assert r["path"] == str(default_path) and r["path_from"] == "default"
+
+
+def test_unresolved_placeholder_counts_as_not_configured(monkeypatch, default_path):
+    monkeypatch.setenv("WEBPERF_CAMPAIGN_CONVENTION", "${user_config.campaign_convention_file}")
+    r = server.get_campaign_convention()
+    assert r["path"] == str(default_path) and "${" not in json.dumps(r)
+
+
+def test_unresolved_placeholder_key_counts_as_no_key(monkeypatch, default_path):
+    monkeypatch.setenv("WEBPERF_API_KEY", "${user_config.api_key}")
+    r = server.get_campaign_convention()
+    assert r["ok"] is True and r["path"] == str(default_path)
 
 
 def test_key_without_site_id_and_without_file_asks_for_site(monkeypatch):
     monkeypatch.setenv("WEBPERF_API_KEY", GOOD_KEY)
-    with pytest.raises(server.WebperfError) as exc:
-        server.get_campaign_convention()
-    assert "site_id" in str(exc.value)
+    r = server.get_campaign_convention()
+    assert r["ok"] is False and r["code"] == "CONVENTION_NOT_CONFIGURED"
+    assert "site_id" in r["errors"][0] and "list_my_sites" in r["next_step"]
+
+
+def test_tilde_is_expanded(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "conv.json").write_text(json.dumps(CONV), encoding="utf-8")
+    monkeypatch.setenv("WEBPERF_CAMPAIGN_CONVENTION", "~/conv.json")
+    r = server.get_campaign_convention()
+    assert r["path"] == str(tmp_path / "conv.json") and r["convention"] == CONV
+
+
+def test_relative_path_is_refused(monkeypatch):
+    monkeypatch.setenv("WEBPERF_CAMPAIGN_CONVENTION", "conv.json")
+    r = server.get_campaign_convention()
+    assert r["ok"] is False and r["code"] == "CONVENTION_FILE_INVALID"
+    assert "absolute" in r["errors"][0]
+
+
+def test_missing_file_offers_the_starter(local):
+    r = server.get_campaign_convention()
+    assert r["ok"] is True and r["convention"] is None and r["starter"]
+    assert r["path"] == str(local) and r["path_from"] == "WEBPERF_CAMPAIGN_CONVENTION"
+
+
+def test_file_with_invalid_json_is_reported(local):
+    local.write_text("{not json", encoding="utf-8")
+    for r in (server.get_campaign_convention(),
+              server.build_campaign_url("https://acme.se/", "facebook", "social", "x"),
+              server.check_campaign_urls(["https://acme.se/"])):
+        assert r["ok"] is False and r["code"] == "CONVENTION_FILE_INVALID"
+        assert str(local) in r["errors"][0]
+
+
+def test_file_with_a_valid_convention_is_read(local_conv):
+    r = server.get_campaign_convention()
+    assert r["ok"] is True and r["convention"] == CONV and "starter" not in r
 
 
 def test_cloud_wins_over_local_file_when_site_id_is_given(cloud, local_conv):
@@ -248,9 +362,8 @@ def test_cloud_wins_over_local_file_when_site_id_is_given(cloud, local_conv):
 
 def test_invalid_local_file_is_reported(local):
     local.write_text('{"format": "ga"}', encoding="utf-8")
-    with pytest.raises(server.WebperfError) as exc:
-        server.get_campaign_convention()
-    assert exc.value.kind == "config" and "format" in str(exc.value)
+    r = server.get_campaign_convention()
+    assert r["code"] == "CONVENTION_FILE_INVALID" and "format" in r["errors"][0]
 
 
 # --- saving ---------------------------------------------------------------
@@ -258,27 +371,26 @@ def test_invalid_local_file_is_reported(local):
 
 def test_save_to_cloud_sends_base_revision(cloud):
     r = server.save_campaign_convention(CONV, site_id=42, base_revision=3)
-    assert r == {"saved": True, "stored_in": "webperf_cloud", "site_id": 42, "revision": 4}
+    assert r == {"ok": True, "saved": True, "stored_in": "webperf_cloud", "site_id": 42,
+                 "revision": 4}
     sent = json.loads(cloud.requests[-1].content)
     assert sent == {"value": CONV, "base_revision": 3}
 
 
 def test_save_to_cloud_needs_base_revision(cloud):
-    with pytest.raises(server.WebperfError) as exc:
-        server.save_campaign_convention(CONV, site_id=42)
-    assert "base_revision" in str(exc.value)
+    r = server.save_campaign_convention(CONV, site_id=42)
+    assert r["ok"] is False and "base_revision" in r["errors"][0]
     assert cloud.requests == []
 
 
 def test_stale_save_is_a_conflict(cloud):
-    with pytest.raises(server.WebperfError) as exc:
-        server.save_campaign_convention(CONV, site_id=42, base_revision=1)
-    assert exc.value.kind == "conflict"
+    r = server.save_campaign_convention(CONV, site_id=42, base_revision=1)
+    assert r["ok"] is False and r["code"] == "CONFLICT"
 
 
 def test_invalid_convention_is_not_sent(cloud):
-    with pytest.raises(server.WebperfError):
-        server.save_campaign_convention(dict(CONV, format="ga"), site_id=42, base_revision=3)
+    r = server.save_campaign_convention(dict(CONV, format="ga"), site_id=42, base_revision=3)
+    assert r["code"] == "INVALID_ARGUMENT"
     assert cloud.requests == []
 
 
@@ -286,6 +398,29 @@ def test_save_to_local_file(local):
     r = server.save_campaign_convention(CONV)
     assert r["stored_in"] == "local_file"
     assert json.loads(local.read_text(encoding="utf-8")) == CONV
+
+
+def test_save_to_default_file_creates_its_folder(default_path):
+    assert not default_path.parent.exists()
+    r = server.save_campaign_convention(CONV)
+    assert r["ok"] is True and r["path"] == str(default_path)
+    assert server.get_campaign_convention()["convention"] == CONV
+
+
+def test_save_to_a_configured_path_in_a_missing_folder_is_refused(monkeypatch, tmp_path):
+    monkeypatch.setenv("WEBPERF_CAMPAIGN_CONVENTION", str(tmp_path / "nope" / "conv.json"))
+    r = server.save_campaign_convention(CONV)
+    assert r["ok"] is False and r["code"] == "CONVENTION_FILE_INVALID"
+    assert not (tmp_path / "nope").exists()
+
+
+def test_all_campaign_tools_read_the_same_file(local):
+    assert server.save_campaign_convention(CONV)["path"] == str(local)
+    assert server.get_campaign_convention()["path"] == str(local)
+    assert server.build_campaign_url("https://acme.se/", "fb", "social",
+                                     "acme_2026q4_host")["ok"] is True
+    assert server.check_campaign_urls(["https://acme.se/"])["ok"] is True
+    assert server.add_campaign_value("medium", "sms")["path"] == str(local)
 
 
 def test_add_value_folds_and_saves(cloud):
@@ -310,8 +445,37 @@ def test_add_existing_value_changes_nothing(local_conv):
 
 
 def test_add_alias_already_pointing_elsewhere_is_refused(local_conv):
-    with pytest.raises(server.WebperfError):
-        server.add_campaign_value("source", "fb_ads", aliases=["FB"])
+    r = server.add_campaign_value("source", "fb_ads", aliases=["FB"])
+    assert r["ok"] is False and r["code"] == "INVALID_ARGUMENT"
+
+
+# --- errors ---------------------------------------------------------------
+
+
+def test_unexpected_exception_is_logged_and_structured(local_conv, monkeypatch, caplog):
+    def boom(*_):
+        raise RuntimeError("kaboom")
+    monkeypatch.setattr(tagging, "evaluate", boom)
+    with caplog.at_level(logging.ERROR, logger="webperf_mcp"):
+        r = server.build_campaign_url("https://acme.se/", "facebook", "social", "x")
+    assert r == {"ok": False, "code": "INTERNAL_ERROR", "errors": [
+        "build_campaign_url failed unexpectedly. The traceback is in the MCP server log."]}
+    assert "kaboom" not in json.dumps(r)
+    assert caplog.records[-1].exc_info[0] is RuntimeError
+
+
+def test_errors_reach_the_client_through_mcp():
+    """mcp 2 hides the text of any exception that is not a ToolError."""
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    result = asyncio.run(server.mcp.call_tool(
+        "build_campaign_url",
+        {"url": "https://acme.se/", "source": "linkedin", "medium": "social", "campaign": "x"}))
+    assert '"code": "CONVENTION_NOT_SAVED"' in result.content[0].text
+
+    with pytest.raises(ToolError) as exc:
+        asyncio.run(server.mcp.call_tool("get_public_site", {"site_id": -1}))
+    assert "site_id must be a positive integer" in str(exc.value)
 
 
 def test_validation_errors_from_the_api_are_passed_on(monkeypatch):
