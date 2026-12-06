@@ -26,6 +26,52 @@
   folder. `get_campaign_convention` reports which file it used in `path` and
   `path_from`.
 - `WEBPERF_CAMPAIGN_CONVENTION` must be an absolute path; `~` is expanded.
+=======
+## 0.6.1 (2026-11-10)
+
+### Added
+
+- Update check. At startup the server asks `api.webperf.se/info` (without the
+  key, never GitHub) for the latest release. If this install is older, the
+  first successful tool result of the session gets a one-line note with the
+  download link, so the assistant can tell the user once. Nothing is installed
+  automatically. Off with **Tell me about new versions** in the extension
+  settings or `WEBPERF_UPDATE_CHECK=false`. Needs api.webperf.se 1.4.1; with an
+  older API the check stays silent.
+- `check_api_key` reports `server_version`, `latest_version`,
+  `update_available` and `update_check_enabled`.
+
+### Fixed
+
+- The server announced an empty version to MCP clients, so an assistant
+  could not tell which release it was talking to. It now sends its version.
+- The `uvx` examples in the README installed 0.4.1.
+
+## 0.6.0 (2026-11-10)
+
+### Added
+
+- `get_audit_overview(site_id, audit_id=None)`: the whole audit in one file of
+  a few tens of KB, whatever the page count. Scores per category, the most
+  important issues with WCAG references and fixes, privacy findings and CrUX,
+  each with a link into the HTML report. Defaults to the newest audit that has
+  an overview. Needs api.webperf.se 1.4.0 and an audit run since November 2026.
+- `list_audits` reports `has_overview` per audit.
+
+### Changed
+
+- `get_audit_file` no longer returns files larger than 200,000 characters of
+  JSON by default, since the category summaries of a big audit reach several
+  MB and overflow the model's context. It returns the size and top-level keys
+  with a pointer to `get_audit_overview`; `allow_large=true` returns the whole
+  file. The limit is set with `WEBPERF_AUDIT_FILE_MAX_CHARS`.
+- `get_audit_file` also accepts `agent_summary.json`.
+
+### Fixed
+
+- `list_audits` returned full `/audit_file/` URLs in `files` since the API
+  started returning `result_files` as a list. It now returns file names, as
+  documented.
 
 ## 0.5.1 (2026-10-16)
 
