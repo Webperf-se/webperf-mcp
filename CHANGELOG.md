@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.2 (2026-12-06)
 
 ### Fixed
 
@@ -26,7 +26,7 @@
   folder. `get_campaign_convention` reports which file it used in `path` and
   `path_from`.
 - `WEBPERF_CAMPAIGN_CONVENTION` must be an absolute path; `~` is expanded.
-=======
+
 ## 0.6.1 (2026-11-10)
 
 ### Added
