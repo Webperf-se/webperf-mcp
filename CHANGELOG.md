@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Every tool's error message reaches the client again. Since the port to
+  mcp 2 (0.4.1), an exception that is not a `ToolError` reaches the client as
+  a bare "Error executing tool <name>", and `WebperfError` was not one.
+  `WebperfError` now subclasses `ToolError`.
+- An optional setting left empty in Claude Desktop arrives as the literal
+  `${user_config...}` placeholder. Such values now count as unset for every
+  `WEBPERF_*` variable. Before, the placeholder was used as the campaign
+  convention's file name, relative to whatever folder the server started in.
+
+### Changed
+
+- The campaign tools (`get_campaign_convention`, `build_campaign_url`,
+  `check_campaign_urls`, `save_campaign_convention`, `add_campaign_value`)
+  return `ok: false` with a `code`, `errors` and, where there is one, a
+  `next_step` instead of raising. Unexpected exceptions are logged with their
+  traceback to stderr and returned as `INTERNAL_ERROR`. Successful results
+  carry `ok: true`.
+- Without an API key and without `WEBPERF_CAMPAIGN_CONVENTION`, the convention
+  is read from and saved to `campaign_convention.json` in the user's config
+  folder. `get_campaign_convention` reports which file it used in `path` and
+  `path_from`.
+- `WEBPERF_CAMPAIGN_CONVENTION` must be an absolute path; `~` is expanded.
+=======
 ## 0.6.1 (2026-11-10)
 
 ### Added
