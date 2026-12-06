@@ -84,7 +84,7 @@
     "campaign_convention_file": {
       "type": "string",
       "title": "Local campaign convention file (optional)",
-      "description": "Path to a JSON file with your campaign tagging convention, for use without an API key. With a key, the convention is stored in Webperf Cloud instead.",
+      "description": "Absolute path to a JSON file with your campaign tagging convention; ~ is expanded. Leave empty to use campaign_convention.json in your config folder (on macOS ~/Library/Application Support/webperf-mcp/). With an API key the convention is stored in Webperf Cloud instead, and this file is only used if you set it.",
       "required": false
     },
     "api_base": {
