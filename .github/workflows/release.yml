@@ -38,7 +38,7 @@ jobs:
           mkdir -p dist
           npx --yes @anthropic-ai/mcpb@2.1.2 pack . "dist/webperf-mcp-${GITHUB_REF_NAME#v}.mcpb"
           ! unzip -l dist/*.mcpb | grep -E '\.env|\.venv/|__pycache__|\.git/'
-      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           files: dist/*.mcpb
           generate_release_notes: true
